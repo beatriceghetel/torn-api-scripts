@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War & Chain Payout Engine
 // @namespace    http://tampermonkey.net/
-// @version      3.1.5
+// @version      3.1.6
 // @description  Fixed pool split calculation matching War Hits % divisor and multiplier correctly.
 // @author       beatrice
 // @license      MIT
@@ -55,6 +55,7 @@
     document.head.appendChild(styleSheet);
 
     let compiledMemberStats = {};
+    let lastChainDiagnostics = [];
 
     function apiGet(url) {
         return new Promise((resolve, reject) => {
@@ -140,6 +141,7 @@
                     <button id="wp-toggle-payout-btn" class="wp-btn config">💰 Rates</button>
                     <button id="wp-toggle-settings-btn" class="wp-btn secondary">⚙️ Key</button>
                     <button id="wp-export-btn" class="wp-btn export" style="display: none;">📥 CSV</button>
+                    <button id="wp-export-api-details-btn" class="wp-btn secondary" style="display: none;">API Detail CSV</button>
                 </div>
             </div>
 
@@ -294,11 +296,13 @@
         });
 
         document.getElementById('wp-export-btn').addEventListener('click', exportPayslipsCSV);
+        document.getElementById('wp-export-api-details-btn').addEventListener('click', exportChainDiagnosticsCSV);
     }
 
     async function fetchAndFilterReports(apiKey, rankId, chainIds) {
         const resultsEl = document.getElementById('wp-results');
         document.getElementById('wp-export-btn').style.display = 'none';
+        document.getElementById('wp-export-api-details-btn').style.display = 'none';
 
         try {
             resultsEl.innerHTML = `<p style="color:#ffca28; font-size:11px;">Fetching faction roster...</p>`;
@@ -313,6 +317,7 @@
             const factionMembers = basicData.members || {};
             const validMemberIds = new Set(Object.keys(factionMembers));
             const stats = {};
+            const chainDiagnostics = [];
 
             Object.entries(factionMembers).forEach(([id, info]) => {
                 stats[String(id)] = { id: String(id), name: info.name, warHits: 0, warScore: 0, chainHits: 0, retals: 0, assists: 0, respect: 0 };
@@ -360,6 +365,19 @@
                     const respect = parseFloat(mStats.respect) || 0;
                     const pureChainHits = rankId ? Math.max(0, totalChainAtks - chainWarAtks) : totalChainAtks;
 
+                    chainDiagnostics.push({
+                        chainId: cId,
+                        memberId: sid,
+                        memberName: factionMembers[sid]?.name || mStats.name || '',
+                        warHits: stats[sid].warHits,
+                        attacks: mStats.attacks ?? '',
+                        war: mStats.war ?? '',
+                        calculatedChainHits: pureChainHits,
+                        assists: mStats.assist ?? mStats.assists ?? 0,
+                        retaliation: mStats.retaliation ?? mStats.retaliations ?? mStats.retal ?? mStats.retals ?? 0,
+                        respect: mStats.respect ?? 0
+                    });
+
                     stats[sid].chainHits += pureChainHits;
                     stats[sid].retals += retals;
                     stats[sid].assists += assists;
@@ -369,6 +387,8 @@
             }
 
             compiledMemberStats = stats;
+            lastChainDiagnostics = chainDiagnostics;
+            document.getElementById('wp-export-api-details-btn').style.display = chainDiagnostics.length ? 'inline-block' : 'none';
             renderPayslips();
         } catch (err) {
             resultsEl.innerHTML = `<p style="color:#f44336; font-size:11px;">${err}</p>`;
@@ -530,6 +550,30 @@
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+    }
+
+    function exportChainDiagnosticsCSV() {
+        if (lastChainDiagnostics.length === 0) return;
+
+        const columns = [
+            'chainId', 'memberId', 'memberName', 'warHits', 'attacks', 'war',
+            'calculatedChainHits', 'assists', 'retaliation', 'respect'
+        ];
+        const csvCell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+        const csv = [
+            columns.map(csvCell).join(','),
+            ...lastChainDiagnostics.map(row => columns.map(column => csvCell(row[column])).join(','))
+        ].join('\n');
+
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'Faction_Chain_API_Diagnostics.csv';
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
     }
 
     window.addEventListener('hashchange', () => {
