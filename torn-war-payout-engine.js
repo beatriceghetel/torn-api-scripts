@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War & Chain Payout Engine
 // @namespace    http://tampermonkey.net/
-// @version      3.1.3
+// @version      3.1.4
 // @description  Fixed pool split calculation matching War Hits % divisor and multiplier correctly.
 // @author       beatrice
 // @license      MIT
@@ -427,6 +427,7 @@
         const perUnitBonus = (splitBasis !== 'none' && totalMetric > 0)
             ? (remainderPool / totalMetric)
             : 0;
+        const perWarHitPayout = rateWar + (splitBasis === 'warhits' ? perUnitBonus : 0);
 
         activeMembers.forEach(m => {
             let memberMetric = 0;
@@ -453,6 +454,7 @@
                 <div><strong>Member Pool:</strong> ${formatMoney(pool)}</div>
                 <div><strong>Direct:</strong> ${formatMoney(totalBasePay)}</div>
                 <div><strong>Split (${basisLabel}):</strong> ${formatMoney(splitBasis !== 'none' ? remainderPool : 0)}</div>
+                <div><strong>Per War Hit:</strong> ${formatMoney(perWarHitPayout)}</div>
                 <div style="color:#4caf50;"><strong>Total:</strong> ${formatMoney(totalDistributed)}</div>
             </div>
             <div class="wp-table-container">
@@ -475,7 +477,10 @@
 
         activeMembers.forEach(m => {
             const parts = [];
-            if (m.warHits > 0 && rateWar > 0) parts.push(`${m.warHits} War (${formatMoney(m.warHits * rateWar)})`);
+            if (m.warHits > 0) {
+                const warPay = rateWar > 0 ? ` (${formatMoney(m.warHits * rateWar)})` : '';
+                parts.push(`${m.warHits} War Hits${warPay}`);
+            }
             if (m.chainHits > 0 && rateChain > 0) parts.push(`${m.chainHits} Chain (${formatMoney(m.chainHits * rateChain)})`);
             if (m.retals > 0 && rateRetal > 0) parts.push(`${m.retals} Retal (${formatMoney(m.retals * rateRetal)})`);
             if (m.assists > 0 && rateAssist > 0) parts.push(`${m.assists} Assist (${formatMoney(m.assists * rateAssist)})`);
