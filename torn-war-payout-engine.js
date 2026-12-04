@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War & Chain Payout Engine
 // @namespace    http://tampermonkey.net/
-// @version      3.1.2
+// @version      3.1.3
 // @description  Fixed pool split calculation matching War Hits % divisor and multiplier correctly.
 // @author       beatrice
 // @license      MIT
@@ -123,6 +123,7 @@
 
         const cfg = {
             pool: GM_getValue('wp_pool', '1000000000'),
+            factionCut: GM_getValue('wp_faction_cut', '0'),
             warHit: GM_getValue('wp_war_hit', '1000000'),
             chainHit: GM_getValue('wp_chain_hit', '120000'),
             retal: GM_getValue('wp_retal', '10000'),
@@ -164,6 +165,10 @@
                     <div class="wp-field">
                         <label>Total Reward Pool ($):</label>
                         <input type="number" id="wp-pool" class="wp-input" value="${cfg.pool}">
+                    </div>
+                    <div class="wp-field">
+                        <label>Faction Cut (%):</label>
+                        <input type="number" id="wp-faction-cut" class="wp-input" min="0" max="100" step="0.1" value="${cfg.factionCut}">
                     </div>
                     <div class="wp-field">
                         <label>Pay per War Hit ($):</label>
@@ -266,6 +271,7 @@
 
         document.getElementById('wp-recalc-btn').addEventListener('click', () => {
             GM_setValue('wp_pool', document.getElementById('wp-pool').value);
+            GM_setValue('wp_faction_cut', document.getElementById('wp-faction-cut').value);
             GM_setValue('wp_war_hit', document.getElementById('wp-war-hit').value);
             GM_setValue('wp_chain_hit', document.getElementById('wp-chain-hit').value);
             GM_setValue('wp_retal', document.getElementById('wp-retal').value);
@@ -348,13 +354,11 @@
                     if (!stats[sid]) stats[sid] = { id: sid, name: mStats.name || `Player [${sid}]`, warHits: 0, warScore: 0, chainHits: 0, retals: 0, assists: 0, respect: 0 };
 
                     const totalChainAtks = parseInt(mStats.attacks, 10) || 0;
-                    const chainWarAtks = parseInt(mStats.war, 10) || 0;
                     const retals = parseInt(mStats.retaliation, 10) || parseInt(mStats.retaliations, 10) || parseInt(mStats.retal, 10) || parseInt(mStats.retals, 10) || 0;
                     const assists = parseInt(mStats.assist, 10) || parseInt(mStats.assists, 10) || 0;
                     const respect = parseFloat(mStats.respect) || 0;
-                    const pureChainHits = rankId ? Math.max(0, totalChainAtks - chainWarAtks) : totalChainAtks;
 
-                    stats[sid].chainHits += pureChainHits;
+                    stats[sid].chainHits += totalChainAtks;
                     stats[sid].retals += retals;
                     stats[sid].assists += assists;
                     stats[sid].respect += respect;
@@ -370,14 +374,20 @@
     }
 
     function formatMoney(num) {
-        return '$' + Math.round(num).toLocaleString();
+        const rounded = Math.round(num);
+        return rounded < 0
+            ? '-$' + Math.abs(rounded).toLocaleString()
+            : '$' + rounded.toLocaleString();
     }
 
     function renderPayslips() {
         const resultsEl = document.getElementById('wp-results');
         const exportBtn = document.getElementById('wp-export-btn');
 
-        const pool = parseFloat(GM_getValue('wp_pool', '1000000000')) || 0;
+        const grossPool = parseFloat(GM_getValue('wp_pool', '1000000000')) || 0;
+        const factionCutPercent = Math.min(100, Math.max(0, parseFloat(GM_getValue('wp_faction_cut', '0')) || 0));
+        const factionCutAmount = grossPool * factionCutPercent / 100;
+        const pool = grossPool - factionCutAmount;
         const rateWar = parseFloat(GM_getValue('wp_war_hit', '1000000')) || 0;
         const rateChain = parseFloat(GM_getValue('wp_chain_hit', '120000')) || 0;
         const rateRetal = parseFloat(GM_getValue('wp_retal', '10000')) || 0;
@@ -413,8 +423,8 @@
             totalBasePay += m.basePay;
         });
 
-        const remainderPool = Math.max(0, pool - totalBasePay);
-        const perUnitBonus = (splitBasis !== 'none' && totalMetric > 0 && remainderPool > 0)
+        const remainderPool = pool - totalBasePay;
+        const perUnitBonus = (splitBasis !== 'none' && totalMetric > 0)
             ? (remainderPool / totalMetric)
             : 0;
 
@@ -438,7 +448,9 @@
 
         let html = `
             <div class="wp-summary-bar">
-                <div><strong>Pool:</strong> ${formatMoney(pool)}</div>
+                <div><strong>Gross Pool:</strong> ${formatMoney(grossPool)}</div>
+                <div><strong>Faction Cut (${factionCutPercent}%):</strong> ${formatMoney(factionCutAmount)}</div>
+                <div><strong>Member Pool:</strong> ${formatMoney(pool)}</div>
                 <div><strong>Direct:</strong> ${formatMoney(totalBasePay)}</div>
                 <div><strong>Split (${basisLabel}):</strong> ${formatMoney(splitBasis !== 'none' ? remainderPool : 0)}</div>
                 <div style="color:#4caf50;"><strong>Total:</strong> ${formatMoney(totalDistributed)}</div>
@@ -468,7 +480,10 @@
             if (m.retals > 0 && rateRetal > 0) parts.push(`${m.retals} Retal (${formatMoney(m.retals * rateRetal)})`);
             if (m.assists > 0 && rateAssist > 0) parts.push(`${m.assists} Assist (${formatMoney(m.assists * rateAssist)})`);
             if (m.respect > 0 && rateRespect > 0) parts.push(`${m.respect.toFixed(2)} Resp (${formatMoney(m.respect * rateRespect)})`);
-            if (m.poolBonus > 0) parts.push(`Pool Share (${formatMoney(m.poolBonus)})`);
+            if (m.poolBonus !== 0) {
+                const label = m.poolBonus < 0 ? 'Pool Deduction' : 'Pool Share';
+                parts.push(`${label} (${formatMoney(m.poolBonus)})`);
+            }
 
             const explanation = parts.length > 0 ? parts.join(' + ') : 'No payable actions';
 
