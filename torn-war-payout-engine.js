@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War & Chain Payout Engine
 // @namespace    http://tampermonkey.net/
-// @version      3.1.6
+// @version      3.1.7
 // @description  Fixed pool split calculation matching War Hits % divisor and multiplier correctly.
 // @author       beatrice
 // @license      MIT
@@ -359,26 +359,28 @@
                     if (!stats[sid]) stats[sid] = { id: sid, name: mStats.name || `Player [${sid}]`, warHits: 0, warScore: 0, chainHits: 0, retals: 0, assists: 0, respect: 0 };
 
                     const totalChainAtks = parseInt(mStats.attacks, 10) || 0;
-                    const chainWarAtks = parseInt(mStats.war, 10) || 0;
                     const retals = parseInt(mStats.retaliation, 10) || parseInt(mStats.retaliations, 10) || parseInt(mStats.retal, 10) || parseInt(mStats.retals, 10) || 0;
                     const assists = parseInt(mStats.assist, 10) || parseInt(mStats.assists, 10) || 0;
                     const respect = parseFloat(mStats.respect) || 0;
-                    const pureChainHits = rankId ? Math.max(0, totalChainAtks - chainWarAtks) : totalChainAtks;
 
                     chainDiagnostics.push({
+                        rankId,
                         chainId: cId,
                         memberId: sid,
                         memberName: factionMembers[sid]?.name || mStats.name || '',
-                        warHits: stats[sid].warHits,
-                        attacks: mStats.attacks ?? '',
-                        war: mStats.war ?? '',
-                        calculatedChainHits: pureChainHits,
+                        warReportStart: warStart,
+                        warReportEnd: warEnd,
+                        rankedWarAttacks: stats[sid].warHits,
+                        rankedWarScore: stats[sid].warScore,
+                        chainReportAttacks: mStats.attacks ?? '',
+                        chainReportWar: mStats.war ?? '',
+                        chainHitsForPayout: totalChainAtks,
                         assists: mStats.assist ?? mStats.assists ?? 0,
                         retaliation: mStats.retaliation ?? mStats.retaliations ?? mStats.retal ?? mStats.retals ?? 0,
                         respect: mStats.respect ?? 0
                     });
 
-                    stats[sid].chainHits += pureChainHits;
+                    stats[sid].chainHits += totalChainAtks;
                     stats[sid].retals += retals;
                     stats[sid].assists += assists;
                     stats[sid].respect += respect;
@@ -556,8 +558,9 @@
         if (lastChainDiagnostics.length === 0) return;
 
         const columns = [
-            'chainId', 'memberId', 'memberName', 'warHits', 'attacks', 'war',
-            'calculatedChainHits', 'assists', 'retaliation', 'respect'
+            'rankId', 'chainId', 'memberId', 'memberName', 'warReportStart', 'warReportEnd',
+            'rankedWarAttacks', 'rankedWarScore', 'chainReportAttacks', 'chainReportWar',
+            'chainHitsForPayout', 'assists', 'retaliation', 'respect'
         ];
         const csvCell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
         const csv = [
