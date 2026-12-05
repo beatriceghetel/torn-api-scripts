@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War & Chain Payout Engine
 // @namespace    http://tampermonkey.net/
-// @version      3.1.9
+// @version      3.2.0
 // @description  Fixed pool split calculation matching War Hits % divisor and multiplier correctly.
 // @author       beatrice
 // @license      MIT
@@ -56,6 +56,7 @@
 
     let compiledMemberStats = {};
     let lastChainDiagnostics = [];
+    let lastRankedWarDiagnostics = [];
 
     function apiGet(url) {
         return new Promise((resolve, reject) => {
@@ -142,6 +143,7 @@
                     <button id="wp-toggle-settings-btn" class="wp-btn secondary">⚙️ Key</button>
                     <button id="wp-export-btn" class="wp-btn export" style="display: none;">📥 CSV</button>
                     <button id="wp-export-api-details-btn" class="wp-btn secondary" style="display: none;">API Detail CSVs (per chain)</button>
+                    <button id="wp-export-war-report-btn" class="wp-btn secondary" style="display: none;">Ranked War CSV</button>
                 </div>
             </div>
 
@@ -297,12 +299,14 @@
 
         document.getElementById('wp-export-btn').addEventListener('click', exportPayslipsCSV);
         document.getElementById('wp-export-api-details-btn').addEventListener('click', exportChainDiagnosticsCSV);
+        document.getElementById('wp-export-war-report-btn').addEventListener('click', exportRankedWarCSV);
     }
 
     async function fetchAndFilterReports(apiKey, rankId, chainIds) {
         const resultsEl = document.getElementById('wp-results');
         document.getElementById('wp-export-btn').style.display = 'none';
         document.getElementById('wp-export-api-details-btn').style.display = 'none';
+        document.getElementById('wp-export-war-report-btn').style.display = 'none';
 
         try {
             resultsEl.innerHTML = `<p style="color:#ffca28; font-size:11px;">Fetching faction roster...</p>`;
@@ -318,6 +322,7 @@
             const validMemberIds = new Set(Object.keys(factionMembers));
             const stats = {};
             const chainDiagnostics = [];
+            const rankedWarDiagnostics = [];
 
             Object.entries(factionMembers).forEach(([id, info]) => {
                 stats[String(id)] = { id: String(id), name: info.name, warHits: 0, warScore: 0, chainHits: 0, retals: 0, assists: 0, respect: 0 };
@@ -333,6 +338,16 @@
                     warEnd = report.war?.end || 0;
                     Object.entries(report.factions[myFactionId].members || {}).forEach(([mId, mData]) => {
                         const sid = String(mId);
+                        rankedWarDiagnostics.push({
+                            rankId,
+                            factionId: myFactionId,
+                            memberId: sid,
+                            memberName: mData.name || factionMembers[sid]?.name || '',
+                            warReportStart: warStart,
+                            warReportEnd: warEnd,
+                            attacks: mData.attacks ?? '',
+                            score: mData.score ?? ''
+                        });
                         if (validMemberIds.has(sid)) {
                             if (!stats[sid]) stats[sid] = { id: sid, name: mData.name, warHits: 0, warScore: 0, chainHits: 0, retals: 0, assists: 0, respect: 0 };
                             stats[sid].warHits = parseInt(mData.attacks, 10) || 0;
@@ -394,7 +409,9 @@
 
             compiledMemberStats = stats;
             lastChainDiagnostics = chainDiagnostics;
+            lastRankedWarDiagnostics = rankedWarDiagnostics;
             document.getElementById('wp-export-api-details-btn').style.display = chainDiagnostics.length ? 'inline-block' : 'none';
+            document.getElementById('wp-export-war-report-btn').style.display = rankedWarDiagnostics.length ? 'inline-block' : 'none';
             renderPayslips();
         } catch (err) {
             resultsEl.innerHTML = `<p style="color:#f44336; font-size:11px;">${err}</p>`;
@@ -590,6 +607,30 @@
             document.body.removeChild(link);
             setTimeout(() => URL.revokeObjectURL(url), 1000);
         });
+    }
+
+    function exportRankedWarCSV() {
+        if (lastRankedWarDiagnostics.length === 0) return;
+
+        const columns = [
+            'rankId', 'factionId', 'memberId', 'memberName',
+            'warReportStart', 'warReportEnd', 'attacks', 'score'
+        ];
+        const csvCell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+        const csv = [
+            columns.map(csvCell).join(','),
+            ...lastRankedWarDiagnostics.map(row => columns.map(column => csvCell(row[column])).join(','))
+        ].join('\n');
+
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `Faction_Ranked_War_${lastRankedWarDiagnostics[0].rankId}_Report.csv`;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
 
     window.addEventListener('hashchange', () => {
