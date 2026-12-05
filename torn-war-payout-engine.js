@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War & Chain Payout Engine
 // @namespace    http://tampermonkey.net/
-// @version      3.1.7
+// @version      3.1.9
 // @description  Fixed pool split calculation matching War Hits % divisor and multiplier correctly.
 // @author       beatrice
 // @license      MIT
@@ -141,7 +141,7 @@
                     <button id="wp-toggle-payout-btn" class="wp-btn config">💰 Rates</button>
                     <button id="wp-toggle-settings-btn" class="wp-btn secondary">⚙️ Key</button>
                     <button id="wp-export-btn" class="wp-btn export" style="display: none;">📥 CSV</button>
-                    <button id="wp-export-api-details-btn" class="wp-btn secondary" style="display: none;">API Detail CSV</button>
+                    <button id="wp-export-api-details-btn" class="wp-btn secondary" style="display: none;">API Detail CSVs (per chain)</button>
                 </div>
             </div>
 
@@ -359,9 +359,13 @@
                     if (!stats[sid]) stats[sid] = { id: sid, name: mStats.name || `Player [${sid}]`, warHits: 0, warScore: 0, chainHits: 0, retals: 0, assists: 0, respect: 0 };
 
                     const totalChainAtks = parseInt(mStats.attacks, 10) || 0;
+                    const chainWarAtks = parseInt(mStats.war, 10) || 0;
                     const retals = parseInt(mStats.retaliation, 10) || parseInt(mStats.retaliations, 10) || parseInt(mStats.retal, 10) || parseInt(mStats.retals, 10) || 0;
                     const assists = parseInt(mStats.assist, 10) || parseInt(mStats.assists, 10) || 0;
                     const respect = parseFloat(mStats.respect) || 0;
+                    const chainHitsForPayout = rankId
+                        ? Math.max(0, totalChainAtks - chainWarAtks)
+                        : totalChainAtks;
 
                     chainDiagnostics.push({
                         rankId,
@@ -374,13 +378,13 @@
                         rankedWarScore: stats[sid].warScore,
                         chainReportAttacks: mStats.attacks ?? '',
                         chainReportWar: mStats.war ?? '',
-                        chainHitsForPayout: totalChainAtks,
+                        chainHitsForPayout,
                         assists: mStats.assist ?? mStats.assists ?? 0,
                         retaliation: mStats.retaliation ?? mStats.retaliations ?? mStats.retal ?? mStats.retals ?? 0,
                         respect: mStats.respect ?? 0
                     });
 
-                    stats[sid].chainHits += totalChainAtks;
+                    stats[sid].chainHits += chainHitsForPayout;
                     stats[sid].retals += retals;
                     stats[sid].assists += assists;
                     stats[sid].respect += respect;
@@ -563,20 +567,29 @@
             'chainHitsForPayout', 'assists', 'retaliation', 'respect'
         ];
         const csvCell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
-        const csv = [
-            columns.map(csvCell).join(','),
-            ...lastChainDiagnostics.map(row => columns.map(column => csvCell(row[column])).join(','))
-        ].join('\n');
+        const diagnosticsByReport = new Map();
 
-        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = 'Faction_Chain_API_Diagnostics.csv';
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        URL.revokeObjectURL(url);
+        lastChainDiagnostics.forEach(row => {
+            const key = `${row.rankId}_${row.chainId}`;
+            if (!diagnosticsByReport.has(key)) diagnosticsByReport.set(key, []);
+            diagnosticsByReport.get(key).push(row);
+        });
+
+        diagnosticsByReport.forEach(rows => {
+            const csv = [
+                columns.map(csvCell).join(','),
+                ...rows.map(row => columns.map(column => csvCell(row[column])).join(','))
+            ].join('\n');
+            const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = `Faction_War_${rows[0].rankId}_Chain_${rows[0].chainId}_API_Diagnostics.csv`;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        });
     }
 
     window.addEventListener('hashchange', () => {
