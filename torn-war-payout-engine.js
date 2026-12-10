@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn War & Chain Payout Engine
 // @namespace    http://tampermonkey.net/
-// @version      3.2.0
-// @description  Fixed pool split calculation matching War Hits % divisor and multiplier correctly.
+// @version      3.4.0
+// @description  War and chain payout calculator with successful attack filtering.
 // @author       beatrice
 // @license      MIT
 // @match        https://www.torn.com/factions.php*
@@ -49,6 +49,19 @@
         .wp-field label { margin-bottom: 3px; }
         .wp-summary-bar { background: #181818; border: 1px solid #333; padding: 8px 10px; border-radius: 4px; margin-bottom: 8px; font-size: 11px; display: flex; flex-wrap: wrap; gap: 10px; justify-content: space-between; }
         .wp-id-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; background: #1a1a1a; padding: 8px; border-radius: 4px; border: 1px solid #333; margin-bottom: 8px; }
+        .wp-filter-row { background: #1a1a1a; border: 1px solid #333; padding: 8px; margin-bottom: 8px; border-radius: 4px; font-size: 11px; color: #ccc; }
+        .wp-attack-breakdown { margin-top: 10px; background: #1a1a1a; border: 1px solid #333; border-radius: 4px; padding: 8px; color: #ccc; font-size: 11px; }
+        .wp-attack-breakdown summary { cursor: pointer; color: #ffca28; font-weight: bold; }
+        .wp-attack-legend { display: flex; flex-wrap: wrap; gap: 10px; margin: 8px 0; }
+        .wp-attack-legend-item { display: inline-flex; align-items: center; gap: 4px; }
+        .wp-attack-row { display: grid; grid-template-columns: minmax(130px, 190px) 1fr; gap: 8px; align-items: start; padding: 6px 0; border-top: 1px solid #333; }
+        .wp-attack-player { overflow-wrap: anywhere; }
+        .wp-attack-squares { display: flex; flex-wrap: wrap; gap: 3px; }
+        .wp-attack-square { display: inline-block; width: 13px; height: 13px; border: 1px solid #111; border-radius: 2px; box-sizing: border-box; }
+        .wp-attack-war { background: #43a047; }
+        .wp-attack-chain { background: #1e88e5; }
+        .wp-attack-failed { background: #e53935; }
+        .wp-attack-assist { background: #757575; }
     `;
     const styleSheet = document.createElement("style");
     styleSheet.innerText = styles;
@@ -57,6 +70,36 @@
     let compiledMemberStats = {};
     let lastChainDiagnostics = [];
     let lastRankedWarDiagnostics = [];
+    let lastAttackFilterSummary = null;
+    let lastAttackDetails = null;
+
+    const successfulAttackResults = new Set(['Attacked', 'Hospitalized', 'Mugged']);
+    const unsuccessfulAttackResults = new Set(['Lost', 'Stalemate', 'Escape', 'Interrupted', 'Timeout', 'Assist', 'Special']);
+
+    function classifyPayoutAttack(attack, validMemberIds, warStart, warEnd, enemyFactionIds, chainWindows) {
+        const timestamp = Number(attack.started);
+        if (!Number.isFinite(timestamp)) {
+            throw new Error('Torn attack history returned an attack without a valid start time.');
+        }
+
+        const attackerId = String(attack.attacker?.id || '');
+        if (!validMemberIds.has(attackerId)) return null;
+
+        const inWar = warStart > 0 && warEnd > 0 && timestamp >= warStart && timestamp <= warEnd;
+        const defenderFactionId = String(attack.defender?.faction?.id || '');
+        const isWarHit = inWar && enemyFactionIds.has(defenderFactionId);
+        const chain = chainWindows.find(window => timestamp >= window.start && timestamp <= window.end);
+        if (!isWarHit && !chain) return null;
+        const type = isWarHit ? 'war' : 'chain';
+        if (unsuccessfulAttackResults.has(attack.result)) {
+            return { attackerId, type, chainId: chain?.chainId, counted: false };
+        }
+        if (!successfulAttackResults.has(attack.result)) {
+            throw new Error(`Torn returned an unrecognized attack result "${attack.result}"; refusing to guess whether it should be paid.`);
+        }
+
+        return { attackerId, type, chainId: chain?.chainId, counted: true };
+    }
 
     function apiGet(url) {
         return new Promise((resolve, reject) => {
@@ -131,7 +174,8 @@
             retal: GM_getValue('wp_retal', '10000'),
             assist: GM_getValue('wp_assist', '25000'),
             respectRate: GM_getValue('wp_respect_rate', '0'),
-            splitBasis: GM_getValue('wp_split_basis', 'score')
+            splitBasis: GM_getValue('wp_split_basis', 'score'),
+            successfulHitsOnly: GM_getValue('wp_successful_hits_only', true)
         };
 
         dashboard.innerHTML = `
@@ -161,6 +205,11 @@
                         <button id="wp-clear-chains-btn" class="wp-btn secondary" style="margin:0;">X</button>
                     </div>
                 </div>
+            </div>
+            <div class="wp-filter-row">
+                <label><input type="checkbox" id="wp-successful-hits-only" ${cfg.successfulHitsOnly ? 'checked' : ''}>
+                    Count successful war/chain attacks only (uses faction attack history; requires API access).</label>
+                <div style="color:#999; margin-top:4px;">Only Attacked, Hospitalized, and Mugged outcomes count as hits.</div>
             </div>
 
             <!-- Payout Config Panel -->
@@ -254,6 +303,9 @@
             document.getElementById('wp-chain-ids').value = '';
             GM_setValue('wp_chain_ids', '');
         });
+        document.getElementById('wp-successful-hits-only').addEventListener('change', event => {
+            GM_setValue('wp_successful_hits_only', event.target.checked);
+        });
 
         document.getElementById('wp-auto-chains-btn').addEventListener('click', async () => {
             const apiKey = GM_getValue('wp_torn_api_key', '');
@@ -290,11 +342,13 @@
             const apiKey = GM_getValue('wp_torn_api_key', '');
             const rankId = document.getElementById('wp-quick-rankid').value.trim();
             const chainIdsRaw = document.getElementById('wp-chain-ids').value.trim();
+            const successfulHitsOnly = document.getElementById('wp-successful-hits-only').checked;
             if (!apiKey) { alert('Configure API Key first.'); togglePanel('settings'); return; }
             if (!rankId && !chainIdsRaw) { alert('Enter War ID or Chain ID(s).'); return; }
             GM_setValue('wp_rank_id', rankId);
             GM_setValue('wp_chain_ids', chainIdsRaw);
-            fetchAndFilterReports(apiKey, rankId, chainIdsRaw.split(',').map(s => s.trim()).filter(Boolean));
+            GM_setValue('wp_successful_hits_only', successfulHitsOnly);
+            fetchAndFilterReports(apiKey, rankId, chainIdsRaw.split(',').map(s => s.trim()).filter(Boolean), successfulHitsOnly);
         });
 
         document.getElementById('wp-export-btn').addEventListener('click', exportPayslipsCSV);
@@ -302,11 +356,13 @@
         document.getElementById('wp-export-war-report-btn').addEventListener('click', exportRankedWarCSV);
     }
 
-    async function fetchAndFilterReports(apiKey, rankId, chainIds) {
+    async function fetchAndFilterReports(apiKey, rankId, chainIds, successfulHitsOnly) {
         const resultsEl = document.getElementById('wp-results');
         document.getElementById('wp-export-btn').style.display = 'none';
         document.getElementById('wp-export-api-details-btn').style.display = 'none';
         document.getElementById('wp-export-war-report-btn').style.display = 'none';
+        lastAttackFilterSummary = null;
+        lastAttackDetails = null;
 
         try {
             resultsEl.innerHTML = `<p style="color:#ffca28; font-size:11px;">Fetching faction roster...</p>`;
@@ -323,6 +379,8 @@
             const stats = {};
             const chainDiagnostics = [];
             const rankedWarDiagnostics = [];
+            const chainWindows = [];
+            const enemyFactionIds = new Set();
 
             Object.entries(factionMembers).forEach(([id, info]) => {
                 stats[String(id)] = { id: String(id), name: info.name, warHits: 0, warScore: 0, chainHits: 0, retals: 0, assists: 0, respect: 0 };
@@ -336,6 +394,9 @@
                 if (report?.factions?.[myFactionId]) {
                     warStart = report.war?.start || 0;
                     warEnd = report.war?.end || 0;
+                    Object.keys(report.factions).forEach(id => {
+                        if (String(id) !== myFactionId) enemyFactionIds.add(String(id));
+                    });
                     Object.entries(report.factions[myFactionId].members || {}).forEach(([mId, mData]) => {
                         const sid = String(mId);
                         rankedWarDiagnostics.push({
@@ -346,7 +407,8 @@
                             warReportStart: warStart,
                             warReportEnd: warEnd,
                             attacks: mData.attacks ?? '',
-                            score: mData.score ?? ''
+                            score: mData.score ?? '',
+                            successfulWarHits: successfulHitsOnly ? 0 : ''
                         });
                         if (validMemberIds.has(sid)) {
                             if (!stats[sid]) stats[sid] = { id: sid, name: mData.name, warHits: 0, warScore: 0, chainHits: 0, retals: 0, assists: 0, respect: 0 };
@@ -354,6 +416,11 @@
                             stats[sid].warScore = parseFloat(mData.score) || 0;
                         }
                     });
+                } else if (successfulHitsOnly) {
+                    throw new Error(`Ranked war #${rankId} has no report for faction ${myFactionId}.`);
+                }
+                if (successfulHitsOnly && (!warStart || !warEnd || !enemyFactionIds.size)) {
+                    throw new Error(`Ranked war #${rankId} is missing its time window or opposing faction details.`);
                 }
             }
 
@@ -362,10 +429,23 @@
                 resultsEl.innerHTML = `<p style="color:#ffca28; font-size:11px;">Fetching Chain #${cId} (${i + 1}/${chainIds.length})...</p>`;
                 const cData = await apiGet(`https://api.torn.com/torn/${cId}?selections=chainreport&key=${apiKey}`);
                 const cReport = cData.chainreport;
-                if (!cReport || !cReport.members) continue;
+                if (!cReport || !cReport.members) {
+                    if (successfulHitsOnly) {
+                        throw new Error(`Chain #${cId} returned no member report; successful-hit filtering cannot verify its attacks.`);
+                    }
+                    continue;
+                }
 
                 if (warStart > 0 && warEnd > 0 && cReport.end && cReport.start) {
                     if (cReport.end < (warStart - 3600) || cReport.start > (warEnd + 3600)) continue;
+                }
+                if (successfulHitsOnly) {
+                    const start = Number(cReport.start);
+                    const end = Number(cReport.end);
+                    if (!Number.isFinite(start) || !Number.isFinite(end) || start <= 0 || end < start) {
+                        throw new Error(`Chain #${cId} is missing a valid time window; successful-hit filtering cannot verify its attacks.`);
+                    }
+                    chainWindows.push({ chainId: cId, start, end });
                 }
 
                 Object.entries(cReport.members).forEach(([mId, mStats]) => {
@@ -394,6 +474,7 @@
                         chainReportAttacks: mStats.attacks ?? '',
                         chainReportWar: mStats.war ?? '',
                         chainHitsForPayout,
+                        successfulChainHits: successfulHitsOnly ? 0 : '',
                         assists: mStats.assist ?? mStats.assists ?? 0,
                         retaliation: mStats.retaliation ?? mStats.retaliations ?? mStats.retal ?? mStats.retals ?? 0,
                         respect: mStats.respect ?? 0
@@ -407,6 +488,74 @@
                 if (i < chainIds.length - 1) await new Promise(r => setTimeout(r, 200));
             }
 
+            if (successfulHitsOnly) {
+                const reportAttemptCount = Object.values(stats).reduce(
+                    (total, member) => total + member.warHits + member.chainHits, 0
+                );
+                const windows = [
+                    ...(warStart && warEnd ? [{ start: Number(warStart), end: Number(warEnd) }] : []),
+                    ...chainWindows
+                ];
+                if (!windows.length) {
+                    throw new Error('No valid war or chain time windows are available for successful-hit filtering.');
+                }
+                const from = Math.min(...windows.map(window => window.start));
+                const to = Math.max(...windows.map(window => window.end));
+                resultsEl.innerHTML = `<p style="color:#ffca28; font-size:11px;">Fetching attack history to exclude unsuccessful hits...</p>`;
+                const attacks = await fetchFactionAttacks(apiKey, from, to);
+                if (!attacks.length && reportAttemptCount > 0) {
+                    throw new Error('Torn returned no attack records for a period with reported attacks; successful-hit totals cannot be verified.');
+                }
+                const countedChainHits = new Map();
+                const attackDetails = [];
+                let eligibleHits = 0;
+                let successfulHits = 0;
+                const classificationArgs = [validMemberIds, warStart, warEnd, enemyFactionIds, chainWindows];
+
+                Object.values(stats).forEach(member => {
+                    member.warHits = 0;
+                    member.chainHits = 0;
+                });
+
+                for (const attack of attacks) {
+                    const classified = classifyPayoutAttack(attack, ...classificationArgs);
+                    if (!classified) continue;
+                    eligibleHits++;
+                    attackDetails.push({
+                        attackerId: classified.attackerId,
+                        type: classified.type,
+                        counted: classified.counted,
+                        chainId: classified.chainId || '',
+                        code: attack.code || '',
+                        started: Number(attack.started),
+                        result: attack.result,
+                        target: attack.defender?.name || (attack.defender?.id ? `Player [${attack.defender.id}]` : 'Unknown target')
+                    });
+                    if (attack.result !== 'Assist' && attack.result !== 'Special') eligibleHits++;
+                    if (!classified.counted) continue;
+                    if (attack.result !== 'Assist' && attack.result !== 'Special') successfulHits++;
+
+                    const member = stats[classified.attackerId];
+                    if (classified.type === 'war') {
+                        member.warHits++;
+                        continue;
+                    }
+
+                    member.chainHits++;
+                    const key = `${classified.chainId}_${classified.attackerId}`;
+                    countedChainHits.set(key, (countedChainHits.get(key) || 0) + 1);
+                }
+
+                rankedWarDiagnostics.forEach(row => {
+                    row.successfulWarHits = stats[row.memberId]?.warHits || 0;
+                });
+                chainDiagnostics.forEach(row => {
+                    row.successfulChainHits = countedChainHits.get(`${row.chainId}_${row.memberId}`) || 0;
+                });
+                lastAttackFilterSummary = { eligibleHits, successfulHits, reportAttemptCount };
+                lastAttackDetails = attackDetails;
+            }
+
             compiledMemberStats = stats;
             lastChainDiagnostics = chainDiagnostics;
             lastRankedWarDiagnostics = rankedWarDiagnostics;
@@ -416,6 +565,36 @@
         } catch (err) {
             resultsEl.innerHTML = `<p style="color:#f44336; font-size:11px;">${err}</p>`;
         }
+    }
+
+    async function fetchFactionAttacks(apiKey, from, to) {
+        let nextUrl = `https://api.torn.com/v2/faction/attacks?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&sort=desc&limit=100&key=${encodeURIComponent(apiKey)}`;
+        const visitedUrls = new Set();
+        const attacks = [];
+
+        while (nextUrl) {
+            const url = new URL(nextUrl);
+            if (visitedUrls.has(url.href)) {
+                throw new Error('Torn attack-history pagination returned a repeated page link.');
+            }
+            visitedUrls.add(url.href);
+
+            const page = await apiGet(url.href);
+            if (!Array.isArray(page.attacks)) {
+                throw new Error('Torn attack-history response did not contain an attacks list.');
+            }
+            attacks.push(...page.attacks);
+            const previousPage = page._metadata?.links?.prev;
+            if (!previousPage) {
+                nextUrl = '';
+            } else {
+                const next = new URL(previousPage, url);
+                next.searchParams.set('key', apiKey);
+                nextUrl = next.href;
+            }
+        }
+
+        return attacks;
     }
 
     function formatMoney(num) {
@@ -554,6 +733,106 @@
 
         html += `</tbody></table></div>`;
         resultsEl.innerHTML = html;
+        if (lastAttackFilterSummary) {
+            const { eligibleHits, successfulHits, reportAttemptCount } = lastAttackFilterSummary;
+            const note = document.createElement('p');
+            note.style.cssText = 'font-size:11px; margin:8px 0 0; color:' +
+                (eligibleHits === reportAttemptCount ? '#9ccc65' : '#ffca28');
+            note.textContent = `Successful-hit filter: ${successfulHits} successful of ${eligibleHits} matching hit attempts. Aggregate report reference: ${reportAttemptCount} attacks.` +
+                (eligibleHits === reportAttemptCount ? '' : ' These totals do not reconcile; check attack-history coverage and report windows. Payout uses the attack-log counts.');
+            resultsEl.appendChild(note);
+        }
+        renderAttackBreakdown(resultsEl);
+    }
+
+    function renderAttackBreakdown(resultsEl) {
+        const section = document.createElement('details');
+        section.className = 'wp-attack-breakdown';
+        const summary = document.createElement('summary');
+
+        if (!lastAttackDetails) {
+            summary.textContent = 'Attack breakdown unavailable';
+            section.appendChild(summary);
+            const note = document.createElement('p');
+            note.textContent = 'Enable successful-hit filtering and recalculate to fetch attack links and outcomes.';
+            section.appendChild(note);
+            resultsEl.appendChild(section);
+            return;
+        }
+
+        summary.textContent = `Attack breakdown (${lastAttackDetails.length} attacks)`;
+        section.appendChild(summary);
+        const legend = document.createElement('div');
+        legend.className = 'wp-attack-legend';
+        [
+            ['wp-attack-war', 'Successful war hit'],
+            ['wp-attack-chain', 'Successful chain hit'],
+            ['wp-attack-failed', 'Unsuccessful / not paid'],
+            ['wp-attack-assist', 'Assist']
+        ].forEach(([className, label]) => {
+            const item = document.createElement('span');
+            item.className = 'wp-attack-legend-item';
+            const square = document.createElement('span');
+            square.className = `wp-attack-square ${className}`;
+            item.append(square, document.createTextNode(label));
+            legend.appendChild(item);
+        });
+        section.appendChild(legend);
+
+        const attacksByMember = new Map();
+        for (const attack of lastAttackDetails) {
+            if (!attacksByMember.has(attack.attackerId)) attacksByMember.set(attack.attackerId, []);
+            attacksByMember.get(attack.attackerId).push(attack);
+        }
+        const members = [...attacksByMember.entries()].map(([id, attacks]) => ({
+            id,
+            name: compiledMemberStats[id]?.name || `Player [${id}]`,
+            attacks,
+            counted: attacks.filter(attack => attack.counted).length
+        })).sort((a, b) => b.counted - a.counted || b.attacks.length - a.attacks.length || a.name.localeCompare(b.name));
+
+        for (const member of members) {
+            const row = document.createElement('div');
+            row.className = 'wp-attack-row';
+            const label = document.createElement('div');
+            label.className = 'wp-attack-player';
+            label.textContent = `${member.name} · ${member.attacks.length} attacks · ${member.counted} counted`;
+            const squares = document.createElement('div');
+            squares.className = 'wp-attack-squares';
+
+            member.attacks.sort((a, b) => a.started - b.started);
+            for (const attack of member.attacks) {
+                const isAssist = attack.result === 'Assist';
+                const colorClass = isAssist
+                    ? 'wp-attack-assist'
+                    : attack.counted
+                        ? `wp-attack-${attack.type}`
+                        : 'wp-attack-failed';
+                const square = attack.code ? document.createElement('a') : document.createElement('span');
+                square.className = `wp-attack-square ${colorClass}`;
+                const time = new Date(attack.started * 1000).toLocaleString();
+                square.title = `${time} · ${attack.result} · ${attack.type} · ${attack.target}` +
+                    (attack.code ? ' · Open attack report' : ' · No attack report link returned');
+                if (attack.code) {
+                    square.href = `https://www.torn.com/loader.php?sid=attackLog&ID=${encodeURIComponent(attack.code)}`;
+                    square.target = '_blank';
+                    square.rel = 'noopener noreferrer';
+                    square.setAttribute('aria-label', square.title);
+                }
+                squares.appendChild(square);
+            }
+
+            row.append(label, squares);
+            section.appendChild(row);
+        }
+
+        if (!members.length) {
+            const note = document.createElement('p');
+            note.textContent = 'No war or selected-chain attacks were returned for these periods.';
+            section.appendChild(note);
+        }
+        section.appendChild(document.createTextNode('Each square is one attack, oldest first. Click it to open the original Torn attack report; hover for details.'));
+        resultsEl.appendChild(section);
     }
 
     function exportPayslipsCSV() {
@@ -581,7 +860,7 @@
         const columns = [
             'rankId', 'chainId', 'memberId', 'memberName', 'warReportStart', 'warReportEnd',
             'rankedWarAttacks', 'rankedWarScore', 'chainReportAttacks', 'chainReportWar',
-            'chainHitsForPayout', 'assists', 'retaliation', 'respect'
+            'chainHitsForPayout', 'successfulChainHits', 'assists', 'retaliation', 'respect'
         ];
         const csvCell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
         const diagnosticsByReport = new Map();
@@ -614,7 +893,7 @@
 
         const columns = [
             'rankId', 'factionId', 'memberId', 'memberName',
-            'warReportStart', 'warReportEnd', 'attacks', 'score'
+            'warReportStart', 'warReportEnd', 'attacks', 'successfulWarHits', 'score'
         ];
         const csvCell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
         const csv = [
