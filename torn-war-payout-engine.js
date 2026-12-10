@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War & Chain Payout Engine
 // @namespace    http://tampermonkey.net/
-// @version      3.4.0
+// @version      3.5.0
 // @description  War and chain payout calculator with successful attack filtering.
 // @author       beatrice
 // @license      MIT
@@ -62,6 +62,7 @@
         .wp-attack-chain { background: #1e88e5; }
         .wp-attack-failed { background: #e53935; }
         .wp-attack-assist { background: #757575; }
+        .wp-payout-has-tooltip { cursor: help; text-decoration: underline dotted #888; text-underline-offset: 2px; }
     `;
     const styleSheet = document.createElement("style");
     styleSheet.innerText = styles;
@@ -520,7 +521,7 @@
                 for (const attack of attacks) {
                     const classified = classifyPayoutAttack(attack, ...classificationArgs);
                     if (!classified) continue;
-                    eligibleHits++;
+                    const isHitAttempt = attack.result !== 'Assist' && attack.result !== 'Special';
                     attackDetails.push({
                         attackerId: classified.attackerId,
                         type: classified.type,
@@ -529,11 +530,12 @@
                         code: attack.code || '',
                         started: Number(attack.started),
                         result: attack.result,
+                        isHitAttempt,
                         target: attack.defender?.name || (attack.defender?.id ? `Player [${attack.defender.id}]` : 'Unknown target')
                     });
-                    if (attack.result !== 'Assist' && attack.result !== 'Special') eligibleHits++;
+                    if (isHitAttempt) eligibleHits++;
                     if (!classified.counted) continue;
-                    if (attack.result !== 'Assist' && attack.result !== 'Special') successfulHits++;
+                    if (isHitAttempt) successfulHits++;
 
                     const member = stats[classified.attackerId];
                     if (classified.type === 'war') {
@@ -733,6 +735,7 @@
 
         html += `</tbody></table></div>`;
         resultsEl.innerHTML = html;
+        addPayoutTooltips(resultsEl, activeMembers, { rateWar, rateChain, rateRetal, rateAssist, rateRespect });
         if (lastAttackFilterSummary) {
             const { eligibleHits, successfulHits, reportAttemptCount } = lastAttackFilterSummary;
             const note = document.createElement('p');
@@ -743,6 +746,140 @@
             resultsEl.appendChild(note);
         }
         renderAttackBreakdown(resultsEl);
+    }
+
+    function addPayoutTooltips(resultsEl, members, rates) {
+        const rows = resultsEl.querySelectorAll('.war-payout-table tbody tr');
+        members.forEach((member, index) => {
+            const cells = rows[index]?.cells;
+            if (!cells) return;
+            setCellTooltip(cells[1], warHitsTooltip(member));
+            setCellTooltip(cells[2], `War score: ${member.warScore.toFixed(2)}. This is the ranked-war report score; it is not recalculated from attack outcomes.`);
+            setCellTooltip(cells[3], chainHitsTooltip(member));
+            setCellTooltip(cells[4], chainMetricTooltip(member, 'retaliation', 'Retaliations'));
+            setCellTooltip(cells[5], chainMetricTooltip(member, 'assists', 'Assists'));
+            setCellTooltip(cells[6], chainMetricTooltip(member, 'respect', 'Respect'));
+            setCellTooltip(cells[7], paycheckTooltip(member, rates));
+        });
+    }
+
+    function setCellTooltip(cell, text) {
+        cell.title = text;
+        cell.setAttribute('aria-label', text);
+        cell.classList.add('wp-payout-has-tooltip');
+    }
+
+    function warHitsTooltip(member) {
+        const memberId = String(member.id);
+        const report = lastRankedWarDiagnostics.find(row => row.memberId === memberId);
+        if (!lastAttackDetails) {
+            return [
+                `Ranked-war report attacks: ${Number.parseInt(report?.attacks, 10) || 0}.`,
+                `Displayed war hits: ${member.warHits}. Attack outcomes are unavailable in aggregate-report mode.`
+            ].join('\n');
+        }
+
+        const attempts = lastAttackDetails.filter(attack =>
+            attack.attackerId === memberId && attack.type === 'war' && attack.isHitAttempt
+        );
+        const successful = attempts.filter(attack => attack.counted).length;
+        const lines = [
+            `War attack attempts in attack history: ${attempts.length}.`,
+            `Successful: ${successful}; unsuccessful: ${attempts.length - successful}.`,
+            `Displayed war hits: ${member.warHits}.`
+        ];
+        if (report) lines.push(`Ranked-war report total: ${Number.parseInt(report.attacks, 10) || 0}.`);
+        lines.push(...unsuccessfulOutcomeLines(attempts));
+        return lines.join('\n');
+    }
+
+    function chainHitsTooltip(member) {
+        const memberId = String(member.id);
+        const reportRows = lastChainDiagnostics.filter(row => row.memberId === memberId);
+        const reportAttacks = reportRows.reduce((sum, row) => sum + (Number.parseInt(row.chainReportAttacks, 10) || 0), 0);
+        const reportWar = reportRows.reduce((sum, row) => sum + (Number.parseInt(row.chainReportWar, 10) || 0), 0);
+        const reportPayoutHits = reportRows.reduce((sum, row) => sum + (Number.parseInt(row.chainHitsForPayout, 10) || 0), 0);
+
+        if (!lastAttackDetails) {
+            const lines = [
+                `Aggregate chain reports: ${reportAttacks} attacks, ${reportWar} marked as war.`,
+                `Report-based chain hits for payout: ${reportPayoutHits}.`,
+                `Displayed chain hits: ${member.chainHits}. Outcomes are unavailable in aggregate-report mode.`
+            ];
+            reportRows.forEach(row => lines.push(
+                `Chain #${row.chainId}: ${Number.parseInt(row.chainReportAttacks, 10) || 0} attacks, ` +
+                `${Number.parseInt(row.chainReportWar, 10) || 0} war, ` +
+                `${Number.parseInt(row.chainHitsForPayout, 10) || 0} report chain hits.`
+            ));
+            return lines.join('\n');
+        }
+
+        const chainAttempts = lastAttackDetails.filter(attack =>
+            attack.attackerId === memberId && attack.chainId && attack.isHitAttempt
+        );
+        const warAttempts = chainAttempts.filter(attack => attack.type === 'war');
+        const failedChainAttempts = chainAttempts.filter(attack => attack.type === 'chain' && !attack.counted);
+        const payableChainHits = chainAttempts.filter(attack => attack.type === 'chain' && attack.counted);
+        const lines = [
+            `Selected-chain attack attempts: ${chainAttempts.length}.`,
+            `War attacks inside those chains: ${warAttempts.length} (${warAttempts.filter(attack => attack.counted).length} successful, ${warAttempts.filter(attack => !attack.counted).length} unsuccessful).`,
+            `Unsuccessful non-war chain attacks: ${failedChainAttempts.length}.`,
+            `Payable chain hits: ${payableChainHits.length}; displayed: ${member.chainHits}.`,
+            `Aggregate report reference: ${reportAttacks} attacks, ${reportWar} marked as war, ${reportPayoutHits} report chain hits.`
+        ];
+
+        const chainIds = new Set([
+            ...reportRows.map(row => String(row.chainId)),
+            ...chainAttempts.map(attack => String(attack.chainId))
+        ]);
+        for (const chainId of chainIds) {
+            const attempts = chainAttempts.filter(attack => String(attack.chainId) === chainId);
+            const wars = attempts.filter(attack => attack.type === 'war');
+            const failed = attempts.filter(attack => attack.type === 'chain' && !attack.counted);
+            const payable = attempts.filter(attack => attack.type === 'chain' && attack.counted);
+            const report = reportRows.find(row => String(row.chainId) === chainId);
+            lines.push(
+                `Chain #${chainId}: ${attempts.length} attempts (${wars.length} war, ${failed.length} unsuccessful non-war, ${payable.length} payable chain)` +
+                (report ? `; report says ${Number.parseInt(report.chainReportAttacks, 10) || 0} total, ${Number.parseInt(report.chainReportWar, 10) || 0} war.` : '.')
+            );
+            lines.push(...unsuccessfulOutcomeLines(failed, `  Chain #${chainId} unsuccessful outcomes`));
+        }
+        return lines.join('\n');
+    }
+
+    function unsuccessfulOutcomeLines(attacks, prefix = 'Unsuccessful outcomes') {
+        const counts = new Map();
+        attacks.filter(attack => !attack.counted && attack.isHitAttempt).forEach(attack => {
+            counts.set(attack.result, (counts.get(attack.result) || 0) + 1);
+        });
+        return counts.size
+            ? [`${prefix}: ${[...counts].map(([result, count]) => `${result} ×${count}`).join(', ')}.`]
+            : [];
+    }
+
+    function chainMetricTooltip(member, field, label) {
+        const rows = lastChainDiagnostics.filter(row => row.memberId === String(member.id));
+        const total = rows.reduce((sum, row) => sum + (Number.parseFloat(row[field]) || 0), 0);
+        const value = field === 'respect' ? total.toFixed(2) : String(total);
+        const lines = [`${label} from selected chain reports: ${value}.`];
+        rows.forEach(row => {
+            const rowValue = Number.parseFloat(row[field]) || 0;
+            if (rowValue) lines.push(`Chain #${row.chainId}: ${field === 'respect' ? rowValue.toFixed(2) : rowValue}.`);
+        });
+        return lines.join('\n');
+    }
+
+    function paycheckTooltip(member, rates) {
+        return [
+            `Total paycheck: ${formatMoney(member.finalPay)}.`,
+            `Direct pay: ${formatMoney(member.basePay)}.`,
+            `War hits: ${member.warHits} × ${formatMoney(rates.rateWar)} = ${formatMoney(member.warHits * rates.rateWar)}.`,
+            `Chain hits: ${member.chainHits} × ${formatMoney(rates.rateChain)} = ${formatMoney(member.chainHits * rates.rateChain)}.`,
+            `Retaliations: ${member.retals} × ${formatMoney(rates.rateRetal)} = ${formatMoney(member.retals * rates.rateRetal)}.`,
+            `Assists: ${member.assists} × ${formatMoney(rates.rateAssist)} = ${formatMoney(member.assists * rates.rateAssist)}.`,
+            `Respect: ${member.respect.toFixed(2)} × ${formatMoney(rates.rateRespect)} = ${formatMoney(member.respect * rates.rateRespect)}.`,
+            `Pool share: ${formatMoney(member.poolBonus)}.`
+        ].join('\n');
     }
 
     function renderAttackBreakdown(resultsEl) {
