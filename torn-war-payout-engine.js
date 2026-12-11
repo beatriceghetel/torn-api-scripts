@@ -532,7 +532,6 @@
                     const classificationArgs = [validMemberIds, warStart, warEnd, enemyFactionIds, chainWindows, includeWarHitsInChainBonus];
 
                     Object.values(stats).forEach(member => {
-                        member.warHits = 0;
                         member.chainHits = 0;
                     });
 
@@ -561,7 +560,6 @@
 
                         const member = stats[classified.attackerId];
                         if (classified.isWarHit) {
-                            member.warHits++;
                             if (classified.counted) {
                                 const key = classified.attackerId;
                                 successfulWarHits.set(key, (successfulWarHits.get(key) || 0) + 1);
@@ -804,9 +802,9 @@
             note.style.cssText = 'font-size:11px; margin:8px 0 0; color:' +
                 (eligibleHits === reportAttemptCount ? '#9ccc65' : '#ffca28');
             note.textContent = `${successfulHits} successful, ${failedHits} failed of ${eligibleHits} hit attempts. ` +
-                `${successfulHitsOnly ? 'Failed hits excluded' : 'Failed hits included'} in payout. ` +
+                `${successfulHitsOnly ? 'Failed hits excluded' : 'Failed hits included'} in history-derived chain counts; war payouts use Torn report counts. ` +
                 `Report reference: ${reportAttemptCount} attacks.` +
-                (eligibleHits === reportAttemptCount ? '' : ' These totals do not reconcile; check attack-history coverage and report windows. Payout uses the attack-log counts.');
+                (eligibleHits === reportAttemptCount ? '' : ' These totals do not reconcile; check attack-history coverage and report windows. War payouts still use Torn report counts.');
             resultsEl.appendChild(note);
         }
         renderAttackBreakdown(resultsEl);
@@ -902,14 +900,14 @@
         );
         const successful = attempts.filter(attack => attack.counted).length;
         const lines = [
-            `Attempts: ${attempts.length}`,
-            `Success: ${successful}`,
-            `Failed: ${attempts.length - successful}`,
+            `Torn report hits: ${member.warHits}`,
+            `Attack-history attempts: ${attempts.length}`,
+            `Attack-history successes: ${successful}`,
+            `Attack-history failed: ${attempts.length - successful}`,
             '',
-            `Displayed: ${member.warHits}`,
-            `Payout: ${lastAttackFilterSummary?.successfulHitsOnly ? 'successful only' : 'failed included'}`
+            'Payout uses Torn report hits'
         ];
-        if (report) lines.push(`Report: ${Number.parseInt(report.attacks, 10) || 0}`);
+        if (report) lines.push(`Report reference: ${Number.parseInt(report.attacks, 10) || 0}`);
         lines.push(...unsuccessfulOutcomeLines(attempts));
         return lines.join('\n');
     }

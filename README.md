@@ -7,7 +7,7 @@ Repository with custom Torn API user scripts to enhance game experience.
 - [`torn-war-payout-engine.js`](./torn-war-payout-engine.js) is the userscript for Torn.
 - The standalone Netlify website is now in the separate [Torn Faction Dashboard repository](https://github.com/beatriceghetel/torn-faction-dashboard). Its integrated page includes outcome-verified report payouts, attack breakdowns, the armory/activity/active-loan tracker, CSV exports, and local demo data.
 
-The userscript and website support successful-only filtering (on by default) and an opt-in dual-pay setting for attacks that overlap war and chain windows. When attack history cannot be fetched or an outcome is unknown, the userscript reports an error instead of silently falling back to aggregate counts.
+The userscript uses Torn's ranked-war report hit counts for war-hit payouts; attack-history outcomes are shown separately for reconciliation. Successful-only filtering (on by default) applies to history-derived chain counts, and the opt-in dual-pay setting pays chain bonus for attacks that overlap war and chain windows. When attack history cannot be fetched or an outcome is unknown, the userscript reports an error.
 
 ## Forum poll chat preview
 
