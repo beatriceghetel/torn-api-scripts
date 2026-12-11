@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn War & Chain Payout Engine
 // @namespace    http://tampermonkey.net/
-// @version      3.7.1
+// @version      3.7.2
 // @description  War and chain payout calculator with configurable overlapping-hit bonuses.
 // @author       beatrice
 // @license      MIT
@@ -69,6 +69,9 @@
         .wp-payout-has-tooltip { cursor: help; text-decoration: underline dotted #888; text-underline-offset: 2px; }
         .wp-payout-tooltip { position: fixed; z-index: 999999; box-sizing: border-box; max-width: min(360px, calc(100vw - 24px)); max-height: min(65vh, 480px); overflow: auto; padding: 10px 12px; border: 1px solid #888; border-radius: 5px; background: #111; color: #fff; box-shadow: 0 3px 12px #000b; font: 12px/1.45 Arial, sans-serif; text-align: left; white-space: pre-wrap; overflow-wrap: anywhere; pointer-events: none; }
         .wp-payout-tooltip[hidden] { display: none; }
+        .wp-source-links { margin-top: 10px; padding-top: 8px; border-top: 1px solid #333; font-size: 11px; color: #ccc; }
+        .wp-source-links a { color: #64b5f6; text-decoration: none; }
+        .wp-source-links a:hover { text-decoration: underline; }
     `;
     const styleSheet = document.createElement("style");
     styleSheet.innerText = styles;
@@ -79,6 +82,9 @@
     let lastRankedWarDiagnostics = [];
     let lastAttackFilterSummary = null;
     let lastAttackDetails = null;
+    let lastChainWarnings = [];
+    let lastSourceRankId = '';
+    let lastSourceChainIds = [];
     let payoutTooltipElement = null;
 
     const successfulAttackResults = new Set(['Attacked', 'Hospitalized', 'Mugged']);
@@ -381,6 +387,10 @@
         document.getElementById('wp-export-war-report-btn').style.display = 'none';
         lastAttackFilterSummary = null;
         lastAttackDetails = null;
+        lastChainWarnings = [];
+        lastSourceRankId = rankId ? String(rankId) : '';
+        lastSourceChainIds = [];
+        chainIds = [...new Set(chainIds)];
 
         try {
             resultsEl.innerHTML = `<p style="color:#ffca28; font-size:11px;">Fetching faction roster...</p>`;
@@ -452,16 +462,23 @@
                     throw new Error(`Chain #${cId} returned no member report; attack-history payouts cannot verify its attacks.`);
                 }
 
-                if (warStart > 0 && warEnd > 0 && cReport.end && cReport.start) {
-                    if (cReport.end < (warStart - 3600) || cReport.start > (warEnd + 3600)) continue;
-                }
                 const start = Number(cReport.start);
                 const end = Number(cReport.end);
                 if (!Number.isFinite(start) || !Number.isFinite(end) || start <= 0 || end < start) {
                     throw new Error(`Chain #${cId} is missing a valid time window; attack-history payouts cannot verify its attacks.`);
-                } else {
-                    chainWindows.push({ chainId: cId, start, end });
                 }
+                if (warStart > 0 && warEnd > 0) {
+                    if (end < warStart || start > warEnd) {
+                        lastChainWarnings.push(`Chain #${cId} excluded: it does not overlap the ranked war window.`);
+                        continue;
+                    }
+                    const chainWarTotal = Object.values(cReport.members).reduce((sum, m) => sum + (parseInt(m.war, 10) || 0), 0);
+                    if (chainWarTotal === 0) {
+                        lastChainWarnings.push(`Chain #${cId} overlaps the war window but has 0 war hits; included.`);
+                    }
+                }
+                chainWindows.push({ chainId: cId, start, end });
+                lastSourceChainIds.push(String(cId));
 
                 Object.entries(cReport.members).forEach(([mId, mStats]) => {
                     const sid = String(mId);
@@ -477,7 +494,7 @@
                         ? Math.max(0, totalChainAtks - chainWarAtks)
                         : totalChainAtks;
                     const payoutChainHits = includeWarHitsInChainBonus ? totalChainAtks : chainHitsForPayout;
-                    reportChainHitCount += chainHitsForPayout;
+                    reportChainHitCount += payoutChainHits;
 
                     chainDiagnostics.push({
                         rankId,
@@ -531,10 +548,6 @@
                     let successfulHits = 0;
                     const classificationArgs = [validMemberIds, warStart, warEnd, enemyFactionIds, chainWindows, includeWarHitsInChainBonus];
 
-                    Object.values(stats).forEach(member => {
-                        member.chainHits = 0;
-                    });
-
                     for (const attack of attacks) {
                         const classified = classifyPayoutAttack(attack, ...classificationArgs);
                         if (!classified) continue;
@@ -558,20 +571,14 @@
                         if (classified.counted) successfulHits++;
                         if (!payable) continue;
 
-                        const member = stats[classified.attackerId];
-                        if (classified.isWarHit) {
-                            if (classified.counted) {
-                                const key = classified.attackerId;
-                                successfulWarHits.set(key, (successfulWarHits.get(key) || 0) + 1);
-                            }
+                        if (classified.isWarHit && classified.counted) {
+                            const key = classified.attackerId;
+                            successfulWarHits.set(key, (successfulWarHits.get(key) || 0) + 1);
                         }
 
-                        if (classified.isChainHit) {
-                            member.chainHits++;
-                            if (classified.counted) {
-                                const key = `${classified.chainId}_${classified.attackerId}`;
-                                countedChainHits.set(key, (countedChainHits.get(key) || 0) + 1);
-                            }
+                        if (classified.isChainHit && classified.counted) {
+                            const key = `${classified.chainId}_${classified.attackerId}`;
+                            countedChainHits.set(key, (countedChainHits.get(key) || 0) + 1);
                         }
                     }
 
@@ -584,7 +591,19 @@
                     chainDiagnostics.forEach(row => {
                         row.successfulChainHits = countedChainHits.get(`${row.chainId}_${row.memberId}`) || 0;
                     });
-                    lastAttackFilterSummary = { eligibleHits, successfulHits, reportAttemptCount, successfulHitsOnly };
+                    const historyWarHits = [...successfulWarHits.values()].reduce((sum, count) => sum + count, 0);
+                    const historyChainHits = [...countedChainHits.values()].reduce((sum, count) => sum + count, 0);
+                    const reportWarHits = Object.values(stats).reduce((sum, member) => sum + member.warHits, 0);
+                    lastAttackFilterSummary = {
+                        eligibleHits,
+                        successfulHits,
+                        reportAttemptCount,
+                        successfulHitsOnly,
+                        historyWarHits,
+                        historyChainHits,
+                        reportWarHits,
+                        reportChainHits: reportChainHitCount
+                    };
                     lastAttackDetails = attackDetails;
                 };
 
@@ -796,18 +815,30 @@
         addPayoutTooltips(resultsEl, activeMembers, { rateWar, rateChain, rateRetal, rateAssist, rateRespect });
         addPayoutTotalTooltips(resultsEl, totals, totalDistributed, activeMembers.length);
         if (lastAttackFilterSummary) {
-            const { eligibleHits, successfulHits, reportAttemptCount, successfulHitsOnly } = lastAttackFilterSummary;
+            const {
+                eligibleHits, successfulHits, successfulHitsOnly,
+                historyWarHits, historyChainHits, reportWarHits, reportChainHits
+            } = lastAttackFilterSummary;
             const failedHits = eligibleHits - successfulHits;
+            const warOk = historyWarHits === reportWarHits;
+            const chainOk = historyChainHits === reportChainHits;
             const note = document.createElement('p');
             note.style.cssText = 'font-size:11px; margin:8px 0 0; color:' +
-                (eligibleHits === reportAttemptCount ? '#9ccc65' : '#ffca28');
+                (warOk && chainOk ? '#9ccc65' : '#ffca28');
             note.textContent = `${successfulHits} successful, ${failedHits} failed of ${eligibleHits} hit attempts. ` +
-                `${successfulHitsOnly ? 'Failed hits excluded' : 'Failed hits included'} in history-derived chain counts; war payouts use Torn report counts. ` +
-                `Report reference: ${reportAttemptCount} attacks.` +
-                (eligibleHits === reportAttemptCount ? '' : ' These totals do not reconcile; check attack-history coverage and report windows. War payouts still use Torn report counts.');
+                `${successfulHitsOnly ? 'Failed hits excluded' : 'Failed hits included'}. ` +
+                `War: ${historyWarHits} in history vs ${reportWarHits} in report${warOk ? '' : ' (mismatch)'}. ` +
+                `Chain: ${historyChainHits} in history vs ${reportChainHits} in chain reports${chainOk ? '' : ' (mismatch)'}.`;
             resultsEl.appendChild(note);
         }
+        if (lastChainWarnings.length) {
+            const warn = document.createElement('p');
+            warn.style.cssText = 'font-size:11px; margin:6px 0 0; color:#ffca28;';
+            warn.textContent = lastChainWarnings.join(' ');
+            resultsEl.appendChild(warn);
+        }
         renderAttackBreakdown(resultsEl);
+        renderSourceLinks(resultsEl);
     }
 
     function addPayoutTooltips(resultsEl, members, rates) {
@@ -1128,6 +1159,38 @@
             section.appendChild(note);
         }
         section.appendChild(document.createTextNode('Each square is one attack, oldest first. Click it to open the original Torn attack report; hover for details.'));
+        resultsEl.appendChild(section);
+    }
+
+    function renderSourceLinks(resultsEl) {
+        const entries = [];
+        if (lastSourceRankId) {
+            entries.push({
+                label: `Ranked War #${lastSourceRankId}`,
+                url: `https://www.torn.com/war.php?step=rankreport&rankID=${encodeURIComponent(lastSourceRankId)}`
+            });
+        }
+        lastSourceChainIds.forEach(chainId => {
+            entries.push({
+                label: `Chain #${chainId}`,
+                url: `https://www.torn.com/war.php?step=chainreport&chainID=${encodeURIComponent(chainId)}`
+            });
+        });
+        if (!entries.length) return;
+        const section = document.createElement('div');
+        section.className = 'wp-source-links';
+        const heading = document.createElement('strong');
+        heading.textContent = 'Sources:';
+        section.appendChild(heading);
+        entries.forEach((entry, index) => {
+            if (index > 0) section.appendChild(document.createTextNode(' · '));
+            const link = document.createElement('a');
+            link.href = entry.url;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            link.textContent = entry.label;
+            section.appendChild(link);
+        });
         resultsEl.appendChild(section);
     }
 
