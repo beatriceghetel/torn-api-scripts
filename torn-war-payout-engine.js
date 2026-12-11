@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Torn War & Chain Payout Engine
 // @namespace    http://tampermonkey.net/
-// @version      3.6.0
-// @description  War and chain payout calculator with successful attack filtering.
+// @version      3.7.1
+// @description  War and chain payout calculator with configurable overlapping-hit bonuses.
 // @author       beatrice
 // @license      MIT
 // @match        https://www.torn.com/factions.php*
@@ -62,6 +62,7 @@
         .wp-attack-square { display: inline-block; width: 13px; height: 13px; border: 1px solid #111; border-radius: 2px; box-sizing: border-box; }
         .wp-attack-war { background: #43a047; }
         .wp-attack-chain { background: #1e88e5; }
+        .wp-attack-war-chain { background: linear-gradient(135deg, #43a047 0 50%, #1e88e5 50% 100%); }
         .wp-attack-failed { background: #e53935; }
         .wp-attack-failed-paid { background: #ffb300; }
         .wp-attack-assist { background: #757575; }
@@ -83,7 +84,7 @@
     const successfulAttackResults = new Set(['Attacked', 'Hospitalized', 'Mugged']);
     const unsuccessfulAttackResults = new Set(['Lost', 'Stalemate', 'Escape', 'Interrupted', 'Timeout', 'Assist', 'Special']);
 
-    function classifyPayoutAttack(attack, validMemberIds, warStart, warEnd, enemyFactionIds, chainWindows) {
+    function classifyPayoutAttack(attack, validMemberIds, warStart, warEnd, enemyFactionIds, chainWindows, includeWarHitsInChainBonus) {
         const timestamp = Number(attack.started);
         if (!Number.isFinite(timestamp)) {
             throw new Error('Torn attack history returned an attack without a valid start time.');
@@ -97,15 +98,16 @@
         const isWarHit = inWar && enemyFactionIds.has(defenderFactionId);
         const chain = chainWindows.find(window => timestamp >= window.start && timestamp <= window.end);
         if (!isWarHit && !chain) return null;
+        const isChainHit = Boolean(chain) && (includeWarHitsInChainBonus || !isWarHit);
         const type = isWarHit ? 'war' : 'chain';
         if (unsuccessfulAttackResults.has(attack.result)) {
-            return { attackerId, type, chainId: chain?.chainId, counted: false };
+            return { attackerId, type, isWarHit, isChainHit, chainId: chain?.chainId, counted: false };
         }
         if (!successfulAttackResults.has(attack.result)) {
             throw new Error(`Torn returned an unrecognized attack result "${attack.result}"; refusing to guess whether it should be paid.`);
         }
 
-        return { attackerId, type, chainId: chain?.chainId, counted: true };
+        return { attackerId, type, isWarHit, isChainHit, chainId: chain?.chainId, counted: true };
     }
 
     function apiGet(url) {
@@ -182,7 +184,8 @@
             assist: GM_getValue('wp_assist', '25000'),
             respectRate: GM_getValue('wp_respect_rate', '0'),
             splitBasis: GM_getValue('wp_split_basis', 'score'),
-            successfulHitsOnly: GM_getValue('wp_successful_hits_only', true)
+            successfulHitsOnly: GM_getValue('wp_successful_hits_only', true),
+            includeWarHitsInChainBonus: GM_getValue('wp_include_war_hits_in_chain_bonus', false)
         };
 
         dashboard.innerHTML = `
@@ -217,6 +220,9 @@
                 <label><input type="checkbox" id="wp-successful-hits-only" ${cfg.successfulHitsOnly ? 'checked' : ''}>
                     Exclude failed war/chain attacks from payout (requires faction attack-history access).</label>
                 <div style="color:#999; margin-top:4px;">When unchecked, failed hits are included. Re-run the engine after changing this setting. Assists and special events are never payable hits.</div>
+                <label style="display:block; margin-top:8px;"><input type="checkbox" id="wp-include-war-hits-in-chain-bonus" ${cfg.includeWarHitsInChainBonus ? 'checked' : ''}>
+                    Pay the chain bonus for hits already counted as war hits.</label>
+                <div style="color:#999; margin-top:4px;">When enabled, an attack in both windows earns both rates. Off by default.</div>
             </div>
 
             <!-- Payout Config Panel -->
@@ -313,6 +319,9 @@
         document.getElementById('wp-successful-hits-only').addEventListener('change', event => {
             GM_setValue('wp_successful_hits_only', event.target.checked);
         });
+        document.getElementById('wp-include-war-hits-in-chain-bonus').addEventListener('change', event => {
+            GM_setValue('wp_include_war_hits_in_chain_bonus', event.target.checked);
+        });
 
         document.getElementById('wp-auto-chains-btn').addEventListener('click', async () => {
             const apiKey = GM_getValue('wp_torn_api_key', '');
@@ -350,12 +359,14 @@
             const rankId = document.getElementById('wp-quick-rankid').value.trim();
             const chainIdsRaw = document.getElementById('wp-chain-ids').value.trim();
             const successfulHitsOnly = document.getElementById('wp-successful-hits-only').checked;
+            const includeWarHitsInChainBonus = document.getElementById('wp-include-war-hits-in-chain-bonus').checked;
             if (!apiKey) { alert('Configure API Key first.'); togglePanel('settings'); return; }
             if (!rankId && !chainIdsRaw) { alert('Enter War ID or Chain ID(s).'); return; }
             GM_setValue('wp_rank_id', rankId);
             GM_setValue('wp_chain_ids', chainIdsRaw);
             GM_setValue('wp_successful_hits_only', successfulHitsOnly);
-            fetchAndFilterReports(apiKey, rankId, chainIdsRaw.split(',').map(s => s.trim()).filter(Boolean), successfulHitsOnly);
+            GM_setValue('wp_include_war_hits_in_chain_bonus', includeWarHitsInChainBonus);
+            fetchAndFilterReports(apiKey, rankId, chainIdsRaw.split(',').map(s => s.trim()).filter(Boolean), successfulHitsOnly, includeWarHitsInChainBonus);
         });
 
         document.getElementById('wp-export-btn').addEventListener('click', exportPayslipsCSV);
@@ -363,7 +374,7 @@
         document.getElementById('wp-export-war-report-btn').addEventListener('click', exportRankedWarCSV);
     }
 
-    async function fetchAndFilterReports(apiKey, rankId, chainIds, successfulHitsOnly) {
+    async function fetchAndFilterReports(apiKey, rankId, chainIds, successfulHitsOnly, includeWarHitsInChainBonus) {
         const resultsEl = document.getElementById('wp-results');
         document.getElementById('wp-export-btn').style.display = 'none';
         document.getElementById('wp-export-api-details-btn').style.display = 'none';
@@ -388,6 +399,7 @@
             const rankedWarDiagnostics = [];
             const chainWindows = [];
             const enemyFactionIds = new Set();
+            let reportChainHitCount = 0;
 
             Object.entries(factionMembers).forEach(([id, info]) => {
                 stats[String(id)] = { id: String(id), name: info.name, warHits: 0, warScore: 0, chainHits: 0, retals: 0, assists: 0, respect: 0 };
@@ -464,6 +476,8 @@
                     const chainHitsForPayout = rankId
                         ? Math.max(0, totalChainAtks - chainWarAtks)
                         : totalChainAtks;
+                    const payoutChainHits = includeWarHitsInChainBonus ? totalChainAtks : chainHitsForPayout;
+                    reportChainHitCount += chainHitsForPayout;
 
                     chainDiagnostics.push({
                         rankId,
@@ -476,14 +490,14 @@
                         rankedWarScore: stats[sid].warScore,
                         chainReportAttacks: mStats.attacks ?? '',
                         chainReportWar: mStats.war ?? '',
-                        chainHitsForPayout,
+                        chainHitsForPayout: payoutChainHits,
                         successfulChainHits: 0,
                         assists: mStats.assist ?? mStats.assists ?? 0,
                         retaliation: mStats.retaliation ?? mStats.retaliations ?? mStats.retal ?? mStats.retals ?? 0,
                         respect: mStats.respect ?? 0
                     });
 
-                    stats[sid].chainHits += chainHitsForPayout;
+                    stats[sid].chainHits += payoutChainHits;
                     stats[sid].retals += retals;
                     stats[sid].assists += assists;
                     stats[sid].respect += respect;
@@ -492,8 +506,8 @@
             }
 
             const reportAttemptCount = Object.values(stats).reduce(
-                (total, member) => total + member.warHits + member.chainHits, 0
-            );
+                (total, member) => total + member.warHits, 0
+            ) + reportChainHitCount;
             const windows = [
                 ...(warStart && warEnd ? [{ start: Number(warStart), end: Number(warEnd) }] : []),
                 ...chainWindows
@@ -515,7 +529,7 @@
                     const attackDetails = [];
                     let eligibleHits = 0;
                     let successfulHits = 0;
-                    const classificationArgs = [validMemberIds, warStart, warEnd, enemyFactionIds, chainWindows];
+                    const classificationArgs = [validMemberIds, warStart, warEnd, enemyFactionIds, chainWindows, includeWarHitsInChainBonus];
 
                     Object.values(stats).forEach(member => {
                         member.warHits = 0;
@@ -530,6 +544,8 @@
                         attackDetails.push({
                             attackerId: classified.attackerId,
                             type: classified.type,
+                            isWarHit: classified.isWarHit,
+                            isChainHit: classified.isChainHit,
                             counted: classified.counted,
                             payable,
                             chainId: classified.chainId || '',
@@ -544,19 +560,20 @@
                         if (!payable) continue;
 
                         const member = stats[classified.attackerId];
-                        if (classified.type === 'war') {
+                        if (classified.isWarHit) {
                             member.warHits++;
                             if (classified.counted) {
                                 const key = classified.attackerId;
                                 successfulWarHits.set(key, (successfulWarHits.get(key) || 0) + 1);
                             }
-                            continue;
                         }
 
-                        member.chainHits++;
-                        if (classified.counted) {
-                            const key = `${classified.chainId}_${classified.attackerId}`;
-                            countedChainHits.set(key, (countedChainHits.get(key) || 0) + 1);
+                        if (classified.isChainHit) {
+                            member.chainHits++;
+                            if (classified.counted) {
+                                const key = `${classified.chainId}_${classified.attackerId}`;
+                                countedChainHits.set(key, (countedChainHits.get(key) || 0) + 1);
+                            }
                         }
                     }
 
@@ -881,7 +898,7 @@
         }
 
         const attempts = lastAttackDetails.filter(attack =>
-            attack.attackerId === memberId && attack.type === 'war' && attack.isHitAttempt
+            attack.attackerId === memberId && attack.isWarHit && attack.isHitAttempt
         );
         const successful = attempts.filter(attack => attack.counted).length;
         const lines = [
@@ -927,10 +944,10 @@
         const chainAttempts = lastAttackDetails.filter(attack =>
             attack.attackerId === memberId && attack.chainId && attack.isHitAttempt
         );
-        const warAttempts = chainAttempts.filter(attack => attack.type === 'war');
+        const warAttempts = chainAttempts.filter(attack => attack.isWarHit);
         const failedWarAttempts = warAttempts.filter(attack => !attack.counted);
-        const failedChainAttempts = chainAttempts.filter(attack => attack.type === 'chain' && !attack.counted);
-        const payableChainHits = chainAttempts.filter(attack => attack.type === 'chain' && attack.payable);
+        const failedChainAttempts = chainAttempts.filter(attack => attack.isChainHit && !attack.counted);
+        const payableChainHits = chainAttempts.filter(attack => attack.isChainHit && attack.payable);
         const lines = [
             `Attempts: ${chainAttempts.length}`,
             `War: ${warAttempts.length} (${warAttempts.filter(attack => attack.counted).length} success)`,
@@ -951,9 +968,9 @@
         ]);
         for (const chainId of chainIds) {
             const attempts = chainAttempts.filter(attack => String(attack.chainId) === chainId);
-            const wars = attempts.filter(attack => attack.type === 'war');
-            const failed = attempts.filter(attack => attack.type === 'chain' && !attack.counted);
-            const payable = attempts.filter(attack => attack.type === 'chain' && attack.payable);
+            const wars = attempts.filter(attack => attack.isWarHit);
+            const failed = attempts.filter(attack => attack.isChainHit && !attack.counted);
+            const payable = attempts.filter(attack => attack.isChainHit && attack.payable);
             const report = reportRows.find(row => String(row.chainId) === chainId);
             lines.push('', `#${chainId}`, `Payable: ${payable.length}`);
             if (wars.length) lines.push(`War: ${wars.length}`);
@@ -1026,6 +1043,9 @@
         [
             ['wp-attack-war', 'Successful war hit'],
             ['wp-attack-chain', 'Successful chain hit'],
+            ...(GM_getValue('wp_include_war_hits_in_chain_bonus', false)
+                ? [['wp-attack-war-chain', 'Successful war + chain hit (both rates)']]
+                : []),
             [failedClass, failedLabel],
             ['wp-attack-assist', 'Assist / special']
         ].forEach(([className, label]) => {
@@ -1075,14 +1095,20 @@
                 const colorClass = isNonHitEvent
                     ? 'wp-attack-assist'
                     : attack.counted
-                        ? `wp-attack-${attack.type}`
+                        ? attack.isWarHit && attack.isChainHit
+                            ? 'wp-attack-war-chain'
+                            : `wp-attack-${attack.type}`
                         : attack.payable
                             ? 'wp-attack-failed-paid'
                             : 'wp-attack-failed';
                 const square = attack.code ? document.createElement('a') : document.createElement('span');
                 square.className = `wp-attack-square ${colorClass}`;
                 const time = new Date(attack.started * 1000).toLocaleString();
-                square.title = `${time} · ${attack.result} · ${attack.type} · ${attack.target}` +
+                const payoutTypes = [
+                    ...(attack.isWarHit ? ['war'] : []),
+                    ...(attack.isChainHit ? ['chain'] : [])
+                ].join(' + ');
+                square.title = `${time} · ${attack.result} · ${payoutTypes || attack.type} · ${attack.target}` +
                     ` · ${attack.payable ? 'Included in payout' : 'Excluded from payout'}` +
                     (attack.code ? ' · Open attack report' : ' · No attack report link returned');
                 if (attack.code) {
